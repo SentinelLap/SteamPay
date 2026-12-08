@@ -1,0 +1,219 @@
+// StreamPay API — data model.
+//
+// `Stream`, `StreamEvent` and `IndexerCursor` are derived from contract events and
+// are written by the indexer only. Everything else is application data.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// A vesting stream as projected from the stream contract's events.
+/// Amounts are token base units (see TOKEN_DECIMALS) stored as decimal strings.
+model Stream {
+  /// Contract stream id (u32) as a decimal string.
+  id         String @id
+  contractId String
+  employer   String
+  receiver   String
+  token      String
+
+  /// Total amount deposited into the stream (escrow).
+  deposit String
+  /// Cumulative amount withdrawn by the receiver.
+  withdrawn String @default("0")
+  /// Cumulative amount refunded to the employer on cancellation.
+  refunded String @default("0")
+
+  /// Chain timestamps, unix seconds.
+  startTime Int
+  cliffTime Int
+  endTime   Int
+
+  cancelled   Boolean @default(false)
+  cancelledAt Int?
+
+  createdLedger   Int
+  lastEventLedger Int
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events StreamEvent[]
+
+  @@index([employer])
+  @@index([receiver])
+  @@index([token])
+  @@index([contractId, lastEventLedger])
+}
+
+/// Raw contract events, keyed by the Stellar RPC event id so each is stored once.
+model StreamEvent {
+  /// Stellar RPC event id, e.g. "0000006036916-0000000001".
+  id             String
+  streamId       String
+  contractId     String
+  /// created | withdrawn | cancelled | topped_up
+  type           String
+  ledger         Int
+  ledgerClosedAt DateTime
+  txHash         String
+  txIndex        Int
+  eventIndex     Int
+  payload        Json
+  createdAt      DateTime @default(now())
+
+  stream Stream @relation(fields: [streamId], references: [id], onDelete: Cascade)
+
+  @@id([id])
+  @@index([streamId, ledger])
+  @@index([ledger])
+}
+
+/// Indexer progress per contract. Updated in the same transaction as the events.
+model IndexerCursor {
+  contractId String   @id
+  lastLedger Int
+  updatedAt  DateTime @updatedAt
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  CONTRIBUTOR
+}
+
+enum PayrollRunStatus {
+  DRAFT
+  SUBMITTED
+  COMPLETED
+  CANCELLED
+}
+
+enum PayrollChunkStatus {
+  PENDING
+  SUBMITTED
+  CONFIRMED
+  FAILED
+}
+
+/// A wallet that signed in. Created on first successful challenge verification.
+model User {
+  id        String   @id @default(cuid())
+  address   String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members Member[]
+  runs    PayrollRun[]
+}
+
+/// Membership of a wallet in an organization. OWNER/ADMIN wallets are the org's paying wallets.
+model Member {
+  id        String     @id @default(cuid())
+  orgId     String
+  address   String
+  role      MemberRole @default(CONTRIBUTOR)
+  label     String?
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, address])
+  @@index([address])
+}
+
+/// One CSV import. A run is chunked into `batch_create` transactions of `chunkSize` streams.
+model PayrollRun {
+  id        String           @id @default(cuid())
+  orgId     String
+  createdBy String
+  /// SAC contract id of the asset paid out.
+  token     String
+  /// Paying wallet (the employer address that will sign the transactions).
+  funder    String
+  status    PayrollRunStatus @default(DRAFT)
+  chunkSize Int
+
+  itemCount   Int    @default(0)
+  totalAmount String @default("0")
+  sourceName  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org    Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  items  PayrollRunItem[]
+  chunks PayrollChunk[]
+
+  @@index([orgId, createdAt])
+}
+
+model PayrollRunItem {
+  id       String @id @default(cuid())
+  runId    String
+  rowIndex Int
+
+  wallet String
+  amount String
+  /// Chain timestamps, unix seconds.
+  startTime Int
+  cliffTime Int
+  endTime   Int
+
+  name  String?
+  email String?
+
+  /// Non-fatal problems (missing account, missing trustline, ...).
+  warnings Json @default("[]")
+  /// Stream id linked back from on-chain once the run is submitted.
+  streamId String?
+
+  createdAt DateTime @default(now())
+
+  run PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, rowIndex])
+  @@index([streamId])
+}
+
+/// Tracks one `batch_create` transaction per chunk of a run.
+model PayrollChunk {
+  id        String             @id @default(cuid())
+  runId     String
+  chunk     Int
+  status    PayrollChunkStatus @default(PENDING)
+  txHash    String?
+  fromLedger Int?
+  itemCount Int                @default(0)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  run PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, chunk])
+}
+
+/// Single-use SEP-10 style challenge, keyed by a random nonce signed by the wallet.
+model AuthChallenge {
+  id        String    @id @default(cuid())
+  address   String
+  nonce     String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([address])
+}
