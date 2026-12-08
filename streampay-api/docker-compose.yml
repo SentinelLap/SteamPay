@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: streampay-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: streampay
+      POSTGRES_PASSWORD: streampay
+      POSTGRES_DB: streampay
+    ports:
+      - '5442:5432'
+    volumes:
+      - streampay-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U streampay -d streampay']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: streampay-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://streampay:streampay@db:5432/streampay?schema=public
+    ports:
+      - '4200:4200'
+    command: sh -c "pnpm db:deploy && node dist/main"
+
+volumes:
+  streampay-db:
